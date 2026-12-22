@@ -52,11 +52,16 @@ function conversationLines(job) {
 }
 
 function workspaceLines(ws) {
-  const multi = ws.repos.length > 1;
+  const refs = ws.refs || [];
+  const multi = ws.repos.length > 1 || refs.length > 0;
   const lines = ['## Çalışma alanı'];
-  if (multi) lines.push('Çalışma dizini birden fazla repo içeriyor; hangisine dokunacağına sen karar ver:');
+  if (ws.repos.length > 1) lines.push('Çalışma dizini birden fazla repo içeriyor; hangisine dokunacağına sen karar ver:');
   for (const r of ws.repos) {
     lines.push(`- ${multi ? `./${r.name}` : '.'}  (GitHub: ${r.slug}, hedef dal: ${r.base}, çalışma dalı: ${ws.branch})`);
+  }
+  for (const r of refs) {
+    lines.push(`- ./${r.name}  (projenin kural deposu, YALNIZ OKU: buradaki değişiklik gönderilmez, silinir)`);
+    if (r.files.length) lines.push(`  İşe başlamadan önce ${r.files.map((f) => `./${r.name}/${f}`).join(', ')} dosyalarından dokunacağın repoyla ilgili olanları oku ve uy.`);
   }
   lines.push('');
   return lines;
