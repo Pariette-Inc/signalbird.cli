@@ -9,9 +9,9 @@
 // görünmez, ana repodaki dal kilitlenmez) ve silmek klasörü silmektir.
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { chooseBase, discoverRepos, remoteHeads } from './discover.mjs';
-import { errText, git, run, tryGit, tryRun } from './git.mjs';
+import { errText, git, isGitRepo, parseSlug, run, tryGit, tryRun } from './git.mjs';
 
 export const MARKER = '.signalbird-job.json';
 const DEP_DIRS = ['node_modules', 'vendor'];
@@ -96,13 +96,18 @@ function abortPending(dir) {
  * Repoları iş klasörüne hazırlar. Takip denemesinde (klon duruyorsa) aynı
  * dalda kalır; yoksa uzaktaki iş dalından, o da yoksa hedef daldan kurar.
  *
- * @returns {{ dir: string, branch: string, repos: Array<{name,path,clone,origin,slug,base}> }}
+ * `refs`: projelerin CLAUDE.md'sinin yüklediği kural depoları (§9.1). Yalnız
+ * okunur; dal açılmaz, push edilmez, PR'ı olmaz.
+ *
+ * @returns {{ dir: string, branch: string, repos: Array<{name,path,clone,origin,slug,base}>, refs: Array<{name,clone,base,files}> }}
  */
 export function prepare({ job, link, workdir, log = () => {} }) {
   const dir = jobDir(workdir, job.code);
   const branch = branchFor(job);
   const target = targetBase(job);
-  const previous = readMarker(dir)?.repos || [];
+  const marker = readMarker(dir);
+  const previous = marker?.repos || [];
+  const previousRefs = marker?.refs || [];
   mkdirSync(dir, { recursive: true });
 
   const discovered = discoverRepos(link.root, link.repos);
@@ -136,6 +141,8 @@ export function prepare({ job, link, workdir, log = () => {} }) {
     // üstünde duruyor, yenisinden kurulur.
     const was = previous.find((p) => p.name === r.name)?.base;
     if (was && was !== base && !remoteHasBranch) removeDir(clone);
+    // Önceki denemede yalnız okunan kural kopyasıydı: iş kopyası temiz kurulur.
+    if (previousRefs.includes(r.name)) removeDir(clone);
 
     if (existsSync(join(clone, '.git'))) {
       abortPending(clone);
@@ -173,15 +180,92 @@ export function prepare({ job, link, workdir, log = () => {} }) {
       : 'Çalışılabilecek repo kalmadı (origin/erişim sorunları yukarıda).');
   }
 
+  const refs = prepareRefs({ dir, repos, previousRefs, log });
+
   writeMarker(dir, {
     job_id: job.id,
     code: job.code,
     branch,
     status: 'running',
     repos: repos.map(({ name, base, slug }) => ({ name, base, slug })),
+    refs: refs.map((r) => r.name),
   });
 
-  return { dir, branch, repos };
+  return { dir, branch, repos, refs };
+}
+
+/** `@../<klasör>/<dosya>` satırları: Claude Code'un dosya yükleme biçimi. */
+function siblingImports(clone) {
+  const out = new Map();
+  for (const file of ['CLAUDE.md', 'AGENTS.md']) {
+    let text = '';
+    try {
+      text = readFileSync(join(clone, file), 'utf8');
+    } catch {
+      continue;
+    }
+    for (const m of text.matchAll(/^@\.\.\/([A-Za-z0-9_][A-Za-z0-9._-]*)\/(\S+)\s*$/gm)) {
+      if (!out.has(m[1])) out.set(m[1], new Set());
+      out.get(m[1]).add(m[2]);
+    }
+  }
+  return out;
+}
+
+/**
+ * Kural deposu iş kopyalarının yanında değilse (hedef dalı taşımıyor ya da
+ * `repos` kısıtı dışında) varsayılan dalından okunmak üzere kopyalanır.
+ * Yalnız ana reponun yanındaki, aynı GitHub hesabına ait depolar alınır.
+ * Kural kopyası işi düşürmez: kurulamazsa nedeni loga yazılır.
+ */
+function prepareRefs({ dir, repos, previousRefs, log }) {
+  const working = new Set(repos.map((r) => r.name));
+  const wanted = new Map();
+  for (const r of repos) {
+    for (const [name, files] of siblingImports(r.clone)) {
+      if (working.has(name)) continue;
+      if (!wanted.has(name)) wanted.set(name, { owner: r.slug.split('/')[0], path: join(dirname(r.path), name), files: new Set() });
+      for (const f of files) wanted.get(name).files.add(f);
+    }
+  }
+
+  const refs = [];
+  for (const [name, { owner, path, files }] of wanted) {
+    const clone = join(dir, name);
+    try {
+      if (!isGitRepo(path)) {
+        log(`${name}: kural deposu bu bilgisayarda yok, kurallar yüklenmeden devam ediliyor.`);
+        continue;
+      }
+      const origin = tryGit(path, 'config', '--get', 'remote.origin.url');
+      if (parseSlug(origin)?.split('/')[0].toLowerCase() !== owner.toLowerCase()) {
+        log(`${name}: başka bir GitHub hesabına ait, kural deposu olarak alınmadı.`);
+        continue;
+      }
+      // Daha önce iş kopyasıysa içinde gönderilmemiş iş olabilir; dokunulmaz.
+      if (existsSync(clone) && !previousRefs.includes(name) && unsafeReasons(clone).length) {
+        log(`${name}: gönderilmemiş değişiklik var, kopya yenilenmedi.`);
+        continue;
+      }
+      const remote = remoteHeads(path);
+      if (!remote) {
+        log(`${name}: origin'e erişilemedi, kurallar yüklenmeden devam ediliyor.`);
+        continue;
+      }
+      const base = remote.heads.includes(remote.head) ? remote.head : chooseBase(remote);
+      removeDir(clone);
+      run('git', ['clone', '--shared', '--no-checkout', '--quiet', path, clone], { timeout: 900000 });
+      git(clone, 'remote', 'set-url', 'origin', origin);
+      git(clone, 'fetch', '--quiet', 'origin', base);
+      git(clone, 'checkout', '--quiet', '--detach', `origin/${base}`);
+      log(`${name}: kurallar okunmak üzere alındı (${base})`);
+      refs.push({ name, clone, base, files: [...files].filter((f) => existsSync(join(clone, f))) });
+    } catch (err) {
+      removeDir(clone);
+      log(`${name}: kural deposu alınamadı: ${errText(err).split('\n')[0]}`);
+    }
+  }
+  return refs;
 }
 
 function aheadCount(clone, ref) {
@@ -254,7 +338,10 @@ export function finalize({ job, ws, title, body, openPr, log = () => {} }) {
     }
   }
 
-  writeMarker(ws.dir, { touched, prs });
+  // Kural kopyaları yalnız okunmak içindi.
+  for (const r of ws.refs || []) removeDir(r.clone);
+
+  writeMarker(ws.dir, { touched, prs, refs: [] });
 
   // Hiçbir repoda iz kalmadıysa iş klasörünün kendisi de gider.
   if (!touched.length) removeDir(ws.dir);
@@ -323,7 +410,8 @@ export function removeJob(workdir, code, { force = false, dryRun = false } = {})
   for (const name of readdirSync(dir)) {
     const clone = join(dir, name);
     if (name === MARKER || !statSync(clone).isDirectory()) continue;
-    const reasons = existsSync(join(clone, '.git')) ? unsafeReasons(clone) : [];
+    const isRef = marker?.refs?.includes(name);
+    const reasons = !isRef && existsSync(join(clone, '.git')) ? unsafeReasons(clone) : [];
     if (reasons.length && !force) {
       kept.push({ name, reasons });
       continue;

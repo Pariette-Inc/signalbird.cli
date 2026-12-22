@@ -577,7 +577,7 @@ export class FixRunner {
       const result = await runAgent({
         cfg: this.cfg,
         name: agent.name,
-        cwd: ws.repos.length > 1 ? ws.dir : ws.repos[0].clone,
+        cwd: ws.repos.length > 1 || ws.refs.length ? ws.dir : ws.repos[0].clone,
         prompt: buildPrompt({ job, ws, lookup: lookupCommand(job.id) }),
         model: null,
         // §15: `fix lookup` işi buradan bulur (komut --job'u da taşır).

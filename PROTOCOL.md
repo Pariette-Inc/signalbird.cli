@@ -376,6 +376,22 @@ Bittiğinde:
   dokunulmayanlar temizlenir. Pushlanmamış commit'i ya da commit edilmemiş
   değişikliği olan klona `--force` olmadan dokunulmaz.
 
+### 9.1 Kural deposu (22 Ara 2026)
+
+Projenin kuralları ayrı bir depoda durabilir; proje `CLAUDE.md`'si (ya da
+`AGENTS.md`'si) onu `@../<depo>/<dosya>` satırıyla yükler. Bu depo çoğu zaman yalnız
+`main` taşır ve hedef dal seçilince (§16.2) ya da `repos` kısıtında işin dışında
+kalır. O zaman CLI onu **yalnız okunmak üzere** iş klasörüne, iş kopyalarının yanına
+alır:
+
+- Kaynak: ana reponun yanındaki aynı adlı yerel depo; GitHub sahibi aynı olmalı.
+- Dal: `origin/HEAD`; iş dalı açılmaz. Her denemede yeniden kurulur.
+- `ws.repos`'a girmez: push edilmez, PR'ı olmaz, "hedef dal hiçbir repoda yok"
+  kararını değiştirmez. İçindeki değişiklik temizliği engellemez, silinir.
+- Prompt dosyaların yolunu yazar (Codex ve Gemini `@` satırını izlemez); çalışma
+  dizini iş klasörüdür.
+- Alınamazsa iş durmaz, nedeni loga yazılır.
+
 Log `seq` değeri `(attempt - 1) * 100000 + n`: her deneme kendi aralığında
 sayar, `unique(job_id, seq)` çakışmaz.
 
@@ -702,8 +718,8 @@ alarm seli maddeyi, maddeler alarmı kuyruktan etmesin.
 (§8). Yalnız PR açılır; hedef dala doğrudan push yoktur (§1). Dal seçildiyse:
 
 - Janet o daldan başlar, PR o dala açılır.
-- O dalı taşımayan repo işin dışında kalır; hiçbirinde yoksa iş `failed` olur ve
-  sebebi yazar. **Başka dala düşülmez**: "live" istendiyse test'e PR açılmaz.
+- O dalı taşımayan repo işin dışında kalır (kural deposu yine okunur, §9.1);
+  hiçbirinde yoksa iş `failed` olur ve sebebi yazar. **Başka dala düşülmez**: "live" istendiyse test'e PR açılmaz.
 
 `PATCH /v1/panel/fix/jobs/{id} {title?, description?, target_base?}`: başlık ve
 açıklama yalnız kuyruktaki maddede (409 `TASK_LOCKED`); hedef dal Janet'ın elinde
